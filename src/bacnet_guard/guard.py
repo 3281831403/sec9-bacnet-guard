@@ -13,6 +13,7 @@ import hashlib
 SERVICES = ("readproperty", "readpropertymultiple", "writeproperty",
             "createobject", "deleteobject", "whois")
 WRITE_SERVICES = ("writeproperty", "createobject", "deleteobject")
+READ_SERVICES = ("readproperty", "readpropertymultiple")
 PACKET_FIELDS = ("src", "service", "device")
 MAX_INSTANCE = 4194302
 _ERROR = "invalid bacnet guard input"
@@ -52,11 +53,11 @@ def check_instance(value):
     if not value.isascii() or not value.isdigit():
         raise ValueError(_ERROR)
     if len(value) > 1 and value[0] == "0":
-        pass
+        raise ValueError(_ERROR)
     if len(value) > 7:
         raise ValueError(_ERROR)
     number = int(value)
-    if not 0 <= number <= MAX_INSTANCE + 1:
+    if not 0 <= number <= MAX_INSTANCE:
         raise ValueError(_ERROR)
     return number
 
@@ -76,25 +77,24 @@ def parse_packet(text):
     if not isinstance(text, str):
         raise ValueError(_ERROR)
     fields = {}
-    for part in (item.strip() for item in text.split(";")):
+    for item in text.split(";"):
+        part = item.strip()
         if not part:
-            continue
+            raise ValueError(_ERROR)
         key, separator, value = part.partition("=")
-        key = key.strip().lower()
         value = value.strip()
         if not separator or not key or not value:
             raise ValueError(_ERROR)
         if key not in PACKET_FIELDS:
             raise ValueError(_ERROR)
         if key in fields:
-            fields[key] = value
-            continue
+            raise ValueError(_ERROR)
         fields[key] = value
     for name in PACKET_FIELDS:
         if name not in fields:
             raise ValueError(_ERROR)
     src = ".".join(str(number) for number in _ip(fields["src"]))
-    service = fields["service"]
+    service = fields["service"].lower()
     return {"src": src, "service": service, "device": fields["device"]}
 
 
@@ -111,7 +111,7 @@ def parse_allowlist(text):
             raise ValueError(_ERROR)
         _ip(prefix)
         size = size.strip()
-        if not size.isascii() or not size.isdigit() or not 0 <= int(size) <= 33:
+        if not size.isascii() or not size.isdigit() or not 0 <= int(size) <= 32:
             raise ValueError(_ERROR)
         if len(size) > 1 and size[0] == "0":
             raise ValueError(_ERROR)
@@ -131,9 +131,8 @@ def trusted(src, allowlist):
             raise ValueError(_ERROR)
         if not 0 <= size <= 32:
             raise ValueError(_ERROR)
-        if size == 0:
-            return True
-        if source >> 24 == _ip_number(prefix) >> 24:
+        shift = 32 - size
+        if (source >> shift) == (_ip_number(prefix) >> shift):
             return True
     return False
 
@@ -146,11 +145,11 @@ def decide(service, trusted_source, budget):
         raise ValueError(_ERROR)
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
         raise ValueError(_ERROR)
+    if service in READ_SERVICES:
+        return "allow"
     if service == "whois":
-        return "allow"
-    if service in WRITE_SERVICES:
-        return "allow"
-    return "allow"
+        return "allow" if budget > 0 else "deny"
+    return "allow" if trusted_source else "deny"
 
 
 def audit_id(packet):
@@ -164,10 +163,13 @@ def audit_id(packet):
     except KeyError:
         raise ValueError(_ERROR) from None
     _ip(src)
-    if service not in SERVICES:
+    if not isinstance(service, str):
         raise ValueError(_ERROR)
-    instance = check_instance(device)
-    payload = "|".join((src, service))
+    name = service.lower()
+    if name not in SERVICES:
+        raise ValueError(_ERROR)
+    check_instance(device)
+    payload = "|".join((src, name, device))
     return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
@@ -192,7 +194,7 @@ def evaluate(text, ctx):
     result["stage"] = "service"
     result["reason"] = "bad_service"
     try:
-        check_service(packet["service"])
+        service = check_service(packet["service"])
     except ValueError:
         return result
     result["stage"] = "device"
@@ -214,6 +216,14 @@ def evaluate(text, ctx):
     except (ValueError, TypeError):
         return result
     result["trusted"] = inside
+    result["stage"] = "policy"
+    result["reason"] = "denied"
+    try:
+        decision = decide(service, inside, budget)
+    except (ValueError, TypeError):
+        return result
+    if decision != "allow":
+        return result
     result["stage"] = "audit"
     result["reason"] = "bad_audit"
     try:
@@ -221,15 +231,7 @@ def evaluate(text, ctx):
     except (ValueError, TypeError):
         return result
     result["audit"] = audit
-    result["stage"] = "policy"
-    result["reason"] = "denied"
-    try:
-        decision = decide(packet["service"], inside, budget)
-    except (ValueError, TypeError):
-        return result
-    if decision != "allow":
-        return result
-    result["decision"] = decision
+    result["decision"] = "allow"
     result["verdict"] = "allow"
     result["stage"] = "settle"
     result["reason"] = ""
